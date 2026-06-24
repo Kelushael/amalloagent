@@ -41,9 +41,35 @@ is your local cpp brain — and puts `amalloagent`, `amalloagent-hub`, and `llam
 amalloagent-hub &                              # sovereign hub on :11435
 amalloagent "build a flask hello-world and curl it"   # autonomous, real terminal
 tmux attach -t amalloagent                     # watch it write code live
+amalloagent                                    # interactive REPL (slash commands below)
 ```
 
-Point it anywhere:
+In the REPL:
+
+```
+/api               add an API key — prompts once, stores it as an env var, never asks again
+/api openai        add a specific provider's key
+/model openai/gpt-4o   switch the brain to a cloud model (uses the stored key)
+/model shard-4b-q5_k_m switch back to a local GGUF
+/models            list local + cloud brains
+/exit
+```
+
+## API keys & cloud models
+
+Run against your own local GGUFs **or** any cloud model. Keys are added once and stored as
+environment variables in `~/.amalloagent/keys.env` (chmod 600, sourceable) — you're never asked
+again:
+
+```bash
+amalloagent /api openai        # enter your key at the prompt -> stored, auto-loaded forever
+amalloagent /model openai/gpt-4o ...   # or use provider/model anywhere
+```
+
+Built-in OpenAI-compatible providers: `openai · ollama · groq · openrouter · venice · deepseek ·
+together`. Any other key works too — `/api MYPROVIDER` stores `MYPROVIDER` as an env var.
+
+Point the local brain anywhere:
 
 ```bash
 AMALLO_HOST=http://127.0.0.1:11435 AMALLO_MODEL=shard-4b-q5_k_m amalloagent "<goal>"

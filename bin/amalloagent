@@ -1,25 +1,41 @@
 #!/usr/bin/env python3
-"""amalloagent — our agent codes in a REAL terminal, in the background, like Claude Code does.
+"""amalloagent — a sovereign autonomous coding agent that writes code in a REAL terminal.
 
-Not a file thread. A real tmux session IS the terminal:
-  - the agent (our shard, via the hub) types commands INTO the tmux pane (send-keys)
-  - reads the real pane output back (capture-pane) and self-corrects
-  - runs the loop AUTONOMOUSLY (no per-action approval) to the goal
-  - runs DETACHED, so it works invisibly in the background
+A real tmux session IS the agent's body: it types commands into the pane (send-keys), reads the
+real output back (capture-pane), self-corrects, and loops autonomously until done. Runs detached,
+so it codes invisibly in the background. Watch it: `tmux attach -t amalloagent`.
 
-Watch it any time:   tmux attach -t amalloagent      (Ctrl-b d to leave it running)
-Run a goal:          amalloagent "build a flask hello-world and curl it"
-Background it:       setsid amalloagent "<goal>" >/tmp/amalloagent.log 2>&1 &
+Brains: your local GGUFs via the hub (:11435, llama.cpp), OR any cloud model — keys are added
+once with `/api`, stored as env vars, and never asked for again.
 
-Endpoint defaults to the sovereign hub (:11435 -> shard via llama.cpp). Override:
-  AMALLO_HOST=http://127.0.0.1:11435  AMALLO_MODEL=shard-4b-q5_k_m
+  amalloagent                       interactive REPL (slash commands: /api /model /models /exit)
+  amalloagent "build a flask app"   run one goal autonomously
+  amalloagent /api                  add a cloud/model API key (stored, auto-loaded forever)
+  amalloagent /api openai           add a specific provider's key
+
+  AMALLO_HOST   default http://127.0.0.1:11435   (the local hub)
+  AMALLO_MODEL  default shard-4b-q5_k_m           (or  provider/model  for cloud, e.g. openai/gpt-4o)
 """
-import os, sys, json, time, subprocess, urllib.request, re
+import os, sys, json, time, subprocess, urllib.request, re, getpass
 
-HOST  = os.environ.get("AMALLO_HOST", "http://127.0.0.1:11435")
-MODEL = os.environ.get("AMALLO_MODEL", "shard-4b-q5_k_m")
-SESS  = os.environ.get("AMALLO_TMUX", "amalloagent")
-MAXT  = int(os.environ.get("AMALLO_MAX_TURNS", "20"))
+HOME   = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".amalloagent")
+KEYS   = os.path.join(CONFIG, "keys.env")
+HOST   = os.environ.get("AMALLO_HOST", "http://127.0.0.1:11435")
+MODEL  = os.environ.get("AMALLO_MODEL", "shard-4b-q5_k_m")
+SESS   = os.environ.get("AMALLO_TMUX", "amalloagent")
+MAXT   = int(os.environ.get("AMALLO_MAX_TURNS", "20"))
+
+# provider -> (OpenAI-compatible base url, env var holding the key)
+PROVIDERS = {
+    "openai":      ("https://api.openai.com",        "OPENAI_API_KEY"),
+    "ollama":      ("https://ollama.com",            "OLLAMA_KEY"),
+    "groq":        ("https://api.groq.com/openai",   "GROQ_API_KEY"),
+    "openrouter":  ("https://openrouter.ai/api",     "OPENROUTER_API_KEY"),
+    "venice":      ("https://api.venice.ai/api",     "VENICE_API_KEY"),
+    "deepseek":    ("https://api.deepseek.com",      "DEEPSEEK_API_KEY"),
+    "together":    ("https://api.together.xyz",      "TOGETHER_API_KEY"),
+}
 
 SYSTEM = """You are amalloagent, an autonomous coding agent with a REAL terminal as your body.
 Work step by step, like a senior engineer. Emit ONE action block per message, then STOP and
@@ -37,12 +53,79 @@ Read the real output, fix errors yourself, keep going. When the goal is fully do
 a final line containing exactly: DONE
 """
 
+# ── key store: prompt once, save as env var, auto-load forever ─────────────────
+def load_keys():
+    try:
+        for line in open(KEYS):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = line[7:] if line.startswith("export ") else line
+            if "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"\''))
+    except FileNotFoundError:
+        pass
+
+def save_key(name, val):
+    os.makedirs(CONFIG, exist_ok=True)
+    lines, found = [], False
+    if os.path.exists(KEYS):
+        for ln in open(KEYS):
+            if re.match(rf"(export\s+)?{re.escape(name)}=", ln.strip()):
+                lines.append(f"export {name}={val}\n"); found = True
+            else:
+                lines.append(ln)
+    if not found:
+        lines.append(f"export {name}={val}\n")
+    open(KEYS, "w").writelines(lines)
+    os.chmod(KEYS, 0o600)
+
+def cmd_api(provider=None):
+    load_keys()
+    if not provider:
+        print("known providers:", ", ".join(PROVIDERS))
+        provider = input("provider (or a custom ENV var name): ").strip()
+    base, envname = PROVIDERS.get(provider, (None, provider.upper()))
+    cur = os.environ.get(envname)
+    prompt = f"enter API key for {envname}" + (" (enter to keep current): " if cur else ": ")
+    val = getpass.getpass(prompt).strip()
+    if not val:
+        print("kept existing." if cur else "nothing entered."); return
+    save_key(envname, val)
+    os.environ[envname] = val
+    where = f" — use it with:  /model {provider}/<model>" if base else ""
+    print(f"stored {envname} in {KEYS} (loaded as an env var; won't ask again).{where}")
+
+# ── brain: local hub, or a cloud provider via stored key ───────────────────────
+def chat(messages, model):
+    if "/" in model:                                   # provider/model -> cloud
+        prov, name = model.split("/", 1)
+        base, envname = PROVIDERS.get(prov, (None, prov.upper()))
+        if not base:
+            return f"(unknown provider '{prov}')"
+        key = os.environ.get(envname)
+        if not key:
+            print(f"no key for {prov}.")
+            cmd_api(prov); key = os.environ.get(envname)
+        if not key:
+            return "(no API key)"
+        url, hdr = f"{base}/v1/chat/completions", {"Authorization": f"Bearer {key}"}
+    else:                                              # local hub (ollama wire)
+        url, hdr, name = f"{HOST}/api/chat", {}, model
+    body = json.dumps({"model": name, "messages": messages, "stream": False}).encode()
+    req = urllib.request.Request(url, data=body, headers={**hdr, "Content-Type": "application/json"})
+    r = json.load(urllib.request.urlopen(req, timeout=900))
+    if "message" in r:                                 # ollama shape
+        return r["message"]["content"]
+    return r["choices"][0]["message"]["content"]       # openai shape
+
+# ── real terminal (tmux) ───────────────────────────────────────────────────────
 def sh(*a):
     return subprocess.run(a, capture_output=True, text=True)
 
 def ensure_session():
     if sh("tmux", "has-session", "-t", SESS).returncode != 0:
-        # clean shell — skip Marcus's interactive bashrc (eye/preview daemons + banner noise)
         sh("tmux", "new-session", "-d", "-s", SESS, "-x", "220", "-y", "50",
            "bash", "--norc", "--noprofile")
         time.sleep(0.4)
@@ -51,10 +134,8 @@ def ensure_session():
         time.sleep(0.3)
 
 def run_in_tmux(cmd, n, timeout=120):
-    """Type cmd into the real tmux terminal, return the real output between markers."""
-    start, end = f"__AXIS_S{n}__", f"__AXIS_E{n}__"
-    wrapped = f"echo {start}; {cmd}; echo {end}$?"
-    sh("tmux", "send-keys", "-t", SESS, "-l", wrapped)
+    start, end = f"__AMA_S{n}__", f"__AMA_E{n}__"
+    sh("tmux", "send-keys", "-t", SESS, "-l", f"echo {start}; {cmd}; echo {end}$?")
     sh("tmux", "send-keys", "-t", SESS, "Enter")
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -68,15 +149,8 @@ def run_in_tmux(cmd, n, timeout=120):
     return "(timed out waiting for terminal)", 124
 
 def note(text):
-    # surface a comment in the real terminal so a watcher sees agent activity
-    sh("tmux", "send-keys", "-t", SESS, "-l", f"# {text}"); sh("tmux", "send-keys", "-t", SESS, "Enter")
-
-def chat(messages):
-    body = json.dumps({"model": MODEL, "messages": messages, "stream": False}).encode()
-    req = urllib.request.Request(f"{HOST}/api/chat", data=body,
-                                 headers={"Content-Type": "application/json"})
-    r = json.load(urllib.request.urlopen(req, timeout=900))
-    return r["message"]["content"]
+    sh("tmux", "send-keys", "-t", SESS, "-l", f"# {text}")
+    sh("tmux", "send-keys", "-t", SESS, "Enter")
 
 def parse_block(text):
     m = re.search(r"```bash\s*\n([\s\S]*?)\n```", text)
@@ -85,17 +159,15 @@ def parse_block(text):
     if m: return ("write", m.group(1).strip(), m.group(2))
     return None
 
-def main():
-    goal = " ".join(sys.argv[1:]).strip()
-    if not goal:
-        print(__doc__); return
+def run_goal(goal, model):
     ensure_session()
-    print(f"amalloagent: goal -> {goal}\n  terminal: tmux attach -t {SESS}\n  brain: {MODEL} @ {HOST}\n")
+    print(f"amalloagent: goal -> {goal}\n  terminal: tmux attach -t {SESS}\n  brain: {model} @ "
+          f"{'cloud' if '/' in model else HOST}\n")
     note(f"amalloagent goal: {goal}")
     msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": goal}]
     for turn in range(1, MAXT + 1):
         try:
-            reply = chat(msgs)
+            reply = chat(msgs, model)
         except Exception as e:
             print(f"[brain error] {e}"); return
         msgs.append({"role": "assistant", "content": reply})
@@ -122,6 +194,55 @@ def main():
             except Exception as e:
                 msgs.append({"role": "user", "content": f"Write failed: {e}. Fix it."})
     print("amalloagent: hit max turns.")
+
+def list_models():
+    try:
+        r = json.load(urllib.request.urlopen(f"{HOST}/api/tags", timeout=8))
+        for m in r.get("models", []):
+            print("  -", m["name"])
+    except Exception as e:
+        print(f"  (hub unreachable: {e})")
+    print("  cloud: " + ", ".join(f"{p}/<model>" for p in PROVIDERS))
+
+# ── REPL with slash commands ───────────────────────────────────────────────────
+def repl():
+    global MODEL
+    load_keys()
+    print(__doc__.split("\n\n")[0])
+    print(f"  brain: {MODEL}   ·  /api  /model <m>  /models  /exit\n")
+    while True:
+        try:
+            line = input("amalloagent> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print(); break
+        if not line:
+            continue
+        if line in ("/exit", "/quit", "exit"):
+            break
+        if line.startswith("/api"):
+            parts = line.split()
+            cmd_api(parts[1] if len(parts) > 1 else None); continue
+        if line == "/models":
+            list_models(); continue
+        if line.startswith("/model"):
+            parts = line.split()
+            if len(parts) > 1:
+                MODEL = parts[1]; print(f"  brain -> {MODEL}")
+            else:
+                print(f"  brain: {MODEL}")
+            continue
+        run_goal(line, MODEL)
+
+def main():
+    load_keys()
+    a = sys.argv[1:]
+    if a and a[0] in ("/api", "api"):
+        cmd_api(a[1] if len(a) > 1 else None); return
+    if a and a[0] in ("/models", "models"):
+        list_models(); return
+    if not a:
+        repl(); return
+    run_goal(" ".join(a), MODEL)
 
 if __name__ == "__main__":
     main()

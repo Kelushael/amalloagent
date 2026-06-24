@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""amalloagent — our agent codes in a REAL terminal, in the background, like Claude Code does.
+
+Not a file thread. A real tmux session IS the terminal:
+  - the agent (our shard, via the hub) types commands INTO the tmux pane (send-keys)
+  - reads the real pane output back (capture-pane) and self-corrects
+  - runs the loop AUTONOMOUSLY (no per-action approval) to the goal
+  - runs DETACHED, so it works invisibly in the background
+
+Watch it any time:   tmux attach -t amalloagent      (Ctrl-b d to leave it running)
+Run a goal:          amalloagent "build a flask hello-world and curl it"
+Background it:       setsid amalloagent "<goal>" >/tmp/amalloagent.log 2>&1 &
+
+Endpoint defaults to the sovereign hub (:11435 -> shard via llama.cpp). Override:
+  AMALLO_HOST=http://127.0.0.1:11435  AMALLO_MODEL=shard-4b-q5_k_m
+"""
+import os, sys, json, time, subprocess, urllib.request, re
+
+HOST  = os.environ.get("AMALLO_HOST", "http://127.0.0.1:11435")
+MODEL = os.environ.get("AMALLO_MODEL", "shard-4b-q5_k_m")
+SESS  = os.environ.get("AMALLO_TMUX", "amalloagent")
+MAXT  = int(os.environ.get("AMALLO_MAX_TURNS", "20"))
+
+SYSTEM = """You are amalloagent, an autonomous coding agent with a REAL terminal as your body.
+Work step by step, like a senior engineer. Emit ONE action block per message, then STOP and
+wait for the real terminal output before continuing.
+
+Run a command:
+```bash
+<command>
+```
+Write/overwrite a file:
+```write:<path>
+<full content>
+```
+Read the real output, fix errors yourself, keep going. When the goal is fully done, reply with
+a final line containing exactly: DONE
+"""
+
+def sh(*a):
+    return subprocess.run(a, capture_output=True, text=True)
+
+def ensure_session():
+    if sh("tmux", "has-session", "-t", SESS).returncode != 0:
+        # clean shell — skip Marcus's interactive bashrc (eye/preview daemons + banner noise)
+        sh("tmux", "new-session", "-d", "-s", SESS, "-x", "220", "-y", "50",
+           "bash", "--norc", "--noprofile")
+        time.sleep(0.4)
+        sh("tmux", "send-keys", "-t", SESS, "-l", "export PS1='amalloagent$ '; cd ~; clear")
+        sh("tmux", "send-keys", "-t", SESS, "Enter")
+        time.sleep(0.3)
+
+def run_in_tmux(cmd, n, timeout=120):
+    """Type cmd into the real tmux terminal, return the real output between markers."""
+    start, end = f"__AXIS_S{n}__", f"__AXIS_E{n}__"
+    wrapped = f"echo {start}; {cmd}; echo {end}$?"
+    sh("tmux", "send-keys", "-t", SESS, "-l", wrapped)
+    sh("tmux", "send-keys", "-t", SESS, "Enter")
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        pane = sh("tmux", "capture-pane", "-p", "-t", SESS, "-S", "-3000").stdout
+        if start in pane and re.search(re.escape(end) + r"\d+", pane):
+            seg = pane.split(start, 1)[1]
+            m = re.search(r"([\s\S]*?)" + re.escape(end) + r"(\d+)", seg)
+            if m:
+                return m.group(1).strip(), int(m.group(2))
+        time.sleep(0.6)
+    return "(timed out waiting for terminal)", 124
+
+def note(text):
+    # surface a comment in the real terminal so a watcher sees agent activity
+    sh("tmux", "send-keys", "-t", SESS, "-l", f"# {text}"); sh("tmux", "send-keys", "-t", SESS, "Enter")
+
+def chat(messages):
+    body = json.dumps({"model": MODEL, "messages": messages, "stream": False}).encode()
+    req = urllib.request.Request(f"{HOST}/api/chat", data=body,
+                                 headers={"Content-Type": "application/json"})
+    r = json.load(urllib.request.urlopen(req, timeout=900))
+    return r["message"]["content"]
+
+def parse_block(text):
+    m = re.search(r"```bash\s*\n([\s\S]*?)\n```", text)
+    if m: return ("bash", None, m.group(1).strip())
+    m = re.search(r"```write:(.+?)\s*\n([\s\S]*?)\n```", text)
+    if m: return ("write", m.group(1).strip(), m.group(2))
+    return None
+
+def main():
+    goal = " ".join(sys.argv[1:]).strip()
+    if not goal:
+        print(__doc__); return
+    ensure_session()
+    print(f"amalloagent: goal -> {goal}\n  terminal: tmux attach -t {SESS}\n  brain: {MODEL} @ {HOST}\n")
+    note(f"amalloagent goal: {goal}")
+    msgs = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": goal}]
+    for turn in range(1, MAXT + 1):
+        try:
+            reply = chat(msgs)
+        except Exception as e:
+            print(f"[brain error] {e}"); return
+        msgs.append({"role": "assistant", "content": reply})
+        print(f"\n── turn {turn} ───────────────\n{reply}\n")
+        if re.search(r"(^|\n)\s*DONE\s*($|\n)", reply):
+            note("DONE"); print("amalloagent: goal complete."); return
+        block = parse_block(reply)
+        if not block:
+            msgs.append({"role": "user", "content": "No action block. Emit one ```bash``` or ```write:``` block, or say DONE."})
+            continue
+        kind, path, payload = block
+        if kind == "bash":
+            out, code = run_in_tmux(payload, turn)
+            print(f"[real terminal rc={code}]\n{out}")
+            msgs.append({"role": "user", "content": f"Terminal output (exit {code}):\n{out}"})
+        else:
+            try:
+                p = os.path.expanduser(path)
+                os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
+                open(p, "w").write(payload)
+                note(f"wrote {path} ({len(payload)} bytes)")
+                msgs.append({"role": "user", "content": f"Wrote {path} ({len(payload)} bytes)."})
+                print(f"[wrote {path}]")
+            except Exception as e:
+                msgs.append({"role": "user", "content": f"Write failed: {e}. Fix it."})
+    print("amalloagent: hit max turns.")
+
+if __name__ == "__main__":
+    main()
